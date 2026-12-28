@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Home, Library, Search, ListMusic, Radio, Play, Pause, SkipForward, SkipBack, Heart, MoreHorizontal,
-  Music2, Plus, Shuffle, Repeat, Repeat1, Disc3, Sparkles, AlertCircle, ChevronLeft, Trash2, Check, UserRound,
+  Music2, Plus, Shuffle, Repeat, Repeat1, Disc3, Sparkles, AlertCircle, ChevronLeft, ChevronDown, Trash2, Check, UserRound,
 } from "lucide-react";
 import { api, type BotStatus, type Playlist, type Track } from "./api";
 
@@ -36,13 +36,14 @@ function TrackList({ tracks, curId, liked, onPlay, onLike, onMenu }: ListProps) 
 }
 
 /* ---------- «добавить в плейлист» ---------- */
-function Sheet({ track, playlists, onToggle, onCreate, onClose }: { track: Track; playlists: Playlist[]; onToggle: (pid: string) => void; onCreate: (name: string) => void; onClose: () => void }) {
+function Sheet({ track, playlists, onToggle, onCreate, onClose, onDelete }: { onDelete: () => void; track: Track; playlists: Playlist[]; onToggle: (pid: string) => void; onCreate: (name: string) => void; onClose: () => void }) {
   const [name, setName] = useState("");
   return <div className="sheet-backdrop" onClick={onClose}><div className="sheet" onClick={e => e.stopPropagation()}>
     <div className="sheet-title"><strong>{track.title}</strong><span>Добавить в плейлист</span></div>
     {playlists.map(p => <button key={p.id} className="sheet-row" onClick={() => onToggle(p.id)}><ListMusic size={17} />{p.name}{p.trackIds.includes(track.id) && <Check size={17} />}</button>)}
     <div className="auth-row"><input value={name} onChange={e => setName(e.target.value)} placeholder="Новый плейлист…" maxLength={60} />
       <button className="primary-button" disabled={!name.trim()} onClick={() => { onCreate(name); setName(""); }}><Plus size={16} /> Создать</button></div>
+    <button className="sheet-row" onClick={onDelete}><Trash2 size={17} />Удалить трек навсегда</button>
   </div></div>;
 }
 
@@ -78,6 +79,7 @@ function Sources({ bot, onRefresh }: { bot: BotStatus | null; onRefresh: () => v
       {bot?.ownerConnected && <div className="job">Бот привязан к Telegram: {bot.ownerName || "владелец"}.</div>}
       {botUrl && <div className="actions"><button className="primary-button" onClick={() => window.open(botUrl, "_blank", "noopener,noreferrer")}>Открыть Telegram-бота ↗</button><button className="text-button" onClick={() => copy(botUrl)}>{copied ? "Ссылка скопирована" : "Скопировать ссылку"}</button></div>}
       <div className="actions"><button className="text-button" disabled={busy} onClick={refresh}>Обновить статус</button></div>
+      <p className="muted" style={{ fontSize: 12 }}>Версия 4.1 · личные библиотеки</p>
       {msg && <p className="telegram-message">{msg}</p>}
       <p className="muted" style={{ marginTop: 16, fontSize: 12 }}>Ограничение: через облачный Telegram Bot API можно скачивать файлы размером до 20 МБ. Для больших файлов понадобится отдельный локальный Bot API Server.</p>
     </div>
@@ -99,7 +101,8 @@ export default function App() {
   const [filter, setFilter] = useState("Все");
   const [sheet, setSheet] = useState<Track | null>(null);
   const [toast, setToast] = useState("");
-  const loaded = useRef(false);
+  const dirty = useRef(0); // счётчик несохранённых правок
+  const streamKey = useRef("");
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const [queue, setQueue] = useState<string[]>([]);
@@ -111,6 +114,7 @@ export default function App() {
   const [time, setTime] = useState(0);
   const [dur, setDur] = useState(0);
   const [volume, setVolume] = useState(1);
+  const [expanded, setExpanded] = useState(false);
 
   const byId = useMemo(() => new Map(tracks.map(t => [t.id, t])), [tracks]);
   const cur = curId ? byId.get(curId) : undefined;
@@ -118,34 +122,49 @@ export default function App() {
   const pick = (ids: string[]) => ids.map(i => byId.get(i)).filter(Boolean) as Track[];
   const flash = (m: string) => { setToast(m); setTimeout(() => setToast(""), 3000); };
 
-  async function reload(all = false) {
+  async function reload() {
     const s = await api.state();
+    streamKey.current = s.streamKey;
     setTracks(s.tracks); setBot(s.bot);
-    if (all) { setPlaylists(s.playlists); setLiked(s.liked); }
+    if (!dirty.current) { setPlaylists(s.playlists); setLiked(s.liked); }
   }
   useEffect(() => {
     (async () => {
-      try { await reload(true); loaded.current = true; setBoot("ready"); }
+      try { await reload(); setBoot("ready"); }
       catch (e: any) { setBootErr(e.message); setBoot("error"); }
     })();
   }, []);
   useEffect(() => {
-    if (!loaded.current) return;
-    const t = setTimeout(() => api.saveState({ playlists, liked }).catch(() => {}), 500);
+    const version = dirty.current;
+    if (!version) return;
+    const t = setTimeout(() => api.saveState({ playlists, liked })
+      .then(() => { if (dirty.current === version) dirty.current = 0; })
+      .catch(() => flash("Не удалось сохранить изменения")), 500);
     return () => clearTimeout(t);
   }, [playlists, liked]);
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      api.state().then(s => { setTracks(s.tracks); setBot(s.bot); }).catch(() => {});
-    }, 5000);
+    const timer = window.setInterval(() => { reload().catch(() => {}); }, 5000);
     return () => window.clearInterval(timer);
   }, []);
+
+  async function removeTrack(id: string) {
+    if (!confirm("Удалить трек навсегда?")) return;
+    try {
+      await api.deleteTrack(id);
+      if (id === curId) { audioRef.current?.pause(); audioRef.current?.removeAttribute("src"); setCurId(null); }
+      setQueue(q => q.filter(x => x !== id));
+      setLiked(v => v.filter(x => x !== id));
+      setPlaylists(v => v.map(p => ({ ...p, trackIds: p.trackIds.filter(x => x !== id) })));
+      setTracks(v => v.filter(t => t.id !== id));
+      setSheet(null);
+    } catch (e: any) { flash(e.message); }
+  }
 
   /* --- плеер --- */
   function load(id: string) {
     const a = audioRef.current; if (!a) return;
     setCurId(id); setTime(0); setDur(0); setBuffering(true);
-    a.src = `/api/stream/${encodeURIComponent(id)}`;
+    a.src = `/api/stream/${encodeURIComponent(id)}?key=${streamKey.current}`;
     a.play().catch(() => {});
   }
   function play(id: string, list: Track[]) { setQueue(list.map(t => t.id)); load(id); }
@@ -179,13 +198,14 @@ export default function App() {
   }, [cur]);
 
   /* --- избранное и плейлисты --- */
-  const toggleLike = (id: string) => setLiked(v => v.includes(id) ? v.filter(x => x !== id) : [...v, id]);
+  const toggleLike = (id: string) => { dirty.current++; setLiked(v => v.includes(id) ? v.filter(x => x !== id) : [...v, id]); };
   const createPlaylist = (name: string, trackId?: string) => {
     if (!name.trim()) return;
+    dirty.current++;
     setPlaylists(v => [...v, { id: uid(), name: name.trim().slice(0, 60), trackIds: trackId ? [trackId] : [] }]);
   };
-  const toggleIn = (pid: string, tid: string) => setPlaylists(v => v.map(p => p.id !== pid ? p : { ...p, trackIds: p.trackIds.includes(tid) ? p.trackIds.filter(x => x !== tid) : [...p.trackIds, tid] }));
-  const deletePlaylist = (pid: string) => { setPlaylists(v => v.filter(p => p.id !== pid)); setOpenPl(null); };
+  const toggleIn = (pid: string, tid: string) => { dirty.current++; setPlaylists(v => v.map(p => p.id !== pid ? p : { ...p, trackIds: p.trackIds.includes(tid) ? p.trackIds.filter(x => x !== tid) : [...p.trackIds, tid] })); };
+  const deletePlaylist = (pid: string) => { dirty.current++; setPlaylists(v => v.filter(p => p.id !== pid)); setOpenPl(null); };
   const playAll = (list: Track[], rnd = false) => {
     if (!list.length) return;
     setShuffle(rnd);
@@ -254,7 +274,7 @@ export default function App() {
         <div className="pl-head">
           <button className="primary-button" disabled={!plTracks.length} onClick={() => playAll(plTracks)}><Play size={16} fill="currentColor" /> Слушать</button>
           <button className="filter-chip" disabled={!plTracks.length} onClick={() => playAll(plTracks, true)}><Shuffle size={13} /> Вперемешку</button>
-          {openPl !== FAV && <button className="text-button" onClick={() => confirm("Удалить плейлист?") && deletePlaylist(openPl)}><Trash2 size={13} /> Удалить</button>}
+          {openPl !== FAV && openPl !== "inbox" && <button className="text-button" onClick={() => confirm("Удалить плейлист?") && deletePlaylist(openPl)}><Trash2 size={13} /> Удалить</button>}
         </div>
         {plTracks.length ? <TrackList {...listProps(plTracks)} /> : <div className="empty"><ListMusic size={30} /><p>Здесь пока пусто. Добавляй треки через «⋯» в списке.</p></div>}
       </section>}
@@ -262,7 +282,7 @@ export default function App() {
       {tab === "Источники" && <Sources bot={bot} onRefresh={() => reload()} />}
     </main>
 
-    <div className="player-bar">
+    <div className="player-bar" onClick={e => { if (cur && !(e.target as HTMLElement).closest("button,input,.progress-line")) setExpanded(true); }}>
       <div className="now-playing"><div className={`cover player-cover ${cur ? cover(cur.id) : "cover-one"}`} /><div><strong>{cur?.title ?? "Ничего не играет"}</strong><span>{buffering ? "Загружаю трек…" : cur ? cur.artist || cur.chatTitle : "Выбери трек"}</span></div>
         {cur && <button className={`icon-button ${liked.includes(cur.id) ? "liked" : ""}`} onClick={() => toggleLike(cur.id)} aria-label="В избранное"><Heart size={17} fill={liked.includes(cur.id) ? "currentColor" : "none"} /></button>}</div>
       <div className="player-controls"><div className="control-buttons">
@@ -279,8 +299,27 @@ export default function App() {
       onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onWaiting={() => setBuffering(true)} onPlaying={() => setBuffering(false)} onCanPlay={() => setBuffering(false)}
       onEnded={() => step(1, true)} onError={() => { setBuffering(false); setPlaying(false); flash("Не удалось загрузить трек"); }} />
 
+    {expanded && cur && <div className="full-player" role="dialog" aria-label="Плеер">
+      <button className="back" onClick={() => setExpanded(false)}><ChevronDown size={20} /> Свернуть</button>
+      <div className={`cover full-cover ${cover(cur.id)}`}><Disc3 size={96} strokeWidth={1} /></div>
+      <div className="full-title"><strong>{cur.title}</strong><span>{buffering ? "Загружаю трек…" : cur.artist || cur.chatTitle}</span></div>
+      <div className="progress-line" onClick={seek}><span style={{ width: `${Math.min(100, (time / (dur || cur.duration || 1)) * 100)}%` }} /></div>
+      <div className="full-time"><span>{fmt(time)}</span><span>{fmt(dur || cur.duration || 0)}</span></div>
+      <div className="full-buttons">
+        <button className={`icon-button ${shuffle ? "liked" : ""}`} onClick={() => setShuffle(!shuffle)} aria-label="Перемешать"><Shuffle size={21} /></button>
+        <button className="icon-button" onClick={() => step(-1)} aria-label="Предыдущий"><SkipBack size={30} fill="currentColor" /></button>
+        <button className="play-button" onClick={toggle} aria-label="Пуск/пауза">{playing ? <Pause size={26} fill="currentColor" /> : <Play size={26} fill="currentColor" />}</button>
+        <button className="icon-button" onClick={() => step(1)} aria-label="Следующий"><SkipForward size={30} fill="currentColor" /></button>
+        <button className={`icon-button ${repeat ? "liked" : ""}`} onClick={() => setRepeat((repeat + 1) % 3)} aria-label="Повтор">{repeat === 2 ? <Repeat1 size={21} /> : <Repeat size={21} />}</button>
+      </div>
+      <div className="full-buttons">
+        <button className={`icon-button ${liked.includes(cur.id) ? "liked" : ""}`} onClick={() => toggleLike(cur.id)} aria-label="В избранное"><Heart size={24} fill={liked.includes(cur.id) ? "currentColor" : "none"} /></button>
+        <button className="icon-button" onClick={() => setSheet(cur)} aria-label="В плейлист"><ListMusic size={24} /></button>
+      </div>
+    </div>}
+
     <nav className="mobile-nav">{tabs.map(({ name, icon: Icon }) => <button key={name} className={tab === name ? "selected" : ""} onClick={() => goTab(name)}><Icon size={19} /><span>{name}</span></button>)}</nav>
-    {sheet && <Sheet track={sheet} playlists={playlists} onToggle={pid => toggleIn(pid, sheet.id)} onCreate={n => createPlaylist(n, sheet.id)} onClose={() => setSheet(null)} />}
+    {sheet && <Sheet track={sheet} playlists={playlists} onToggle={pid => toggleIn(pid, sheet.id)} onCreate={n => createPlaylist(n, sheet.id)} onClose={() => setSheet(null)} onDelete={() => removeTrack(sheet.id)} />}
     {toast && <div className="toast">{toast}</div>}
   </div>;
 }

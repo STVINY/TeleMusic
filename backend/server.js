@@ -3,33 +3,75 @@ import "dotenv/config";
 import express from "express";
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { state, save, AUDIO } from "./store.js";
+import { state, save, AUDIO, getUser } from "./store.js";
 import { startBot, botStatus } from "./bot.js";
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
 
 app.get("/api/health", (_req, res) =>
-  res.json({ ok: true, bot: botStatus() })
+  res.json({ ok: true, version: "4.1", bot: botStatus() })
 );
 
 app.get("/api/bot/status", (_req, res) =>
   res.json(botStatus())
 );
 
-app.get("/api/state", (_req, res) => {
-  const db = state();
+// Проверка подписи Telegram Mini App
+function telegramUser(initData) {
+  const p = new URLSearchParams(initData);
+  const hash = p.get("hash") || "";
+  p.delete("hash");
+  const check = [...p].map(([k, v]) => `${k}=${v}`).sort().join("\n");
+  const secret = crypto.createHmac("sha256", "WebAppData").update(process.env.BOT_TOKEN?.trim() || "").digest();
+  const sign = crypto.createHmac("sha256", secret).update(check).digest("hex");
+  if (!process.env.BOT_TOKEN || hash.length !== sign.length || !crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(sign))) return null;
+  if (Date.now() / 1000 - Number(p.get("auth_date")) > 7 * 86400) return null;
+  try { return JSON.parse(p.get("user")); } catch { return null; }
+}
+const byKey = (key) => key && Object.values(state().users).find((u) => u.key === key);
+
+function auth(req, res, next) {
+  const [type, ...rest] = (req.headers.authorization || "").split(" ");
+  const value = rest.join(" ");
+  if (type === "tma") {
+    const tg = telegramUser(value);
+    if (tg?.id) { req.user = getUser(String(tg.id), [tg.first_name, tg.last_name].filter(Boolean).join(" ")); save(); }
+  } else if (type === "key") req.user = byKey(value);
+  if (!req.user) return res.status(401).json({ error: "Открой TeleMusic через бота: отправь ему /start" });
+  next();
+}
+
+app.get("/api/state", auth, (req, res) => {
+  const u = req.user;
   res.json({
-    tracks: Object.values(db.tracks).sort((a, b) => b.date - a.date),
-    playlists: db.playlists || [],
-    liked: db.liked || [],
-    bot: botStatus()
+    tracks: Object.values(u.tracks).sort((a, b) => b.date - a.date),
+    playlists: u.playlists,
+    liked: u.liked,
+    streamKey: u.key,
+    bot: { ...botStatus(), ownerConnected: true, ownerName: u.name || "" }
   });
 });
 
-app.put("/api/state", (req, res) => {
-  const db = state();
+app.delete("/api/tracks/:id", auth, (req, res) => {
+  const u = req.user;
+  const { id } = req.params;
+  if (!Object.hasOwn(u.tracks, id)) return res.status(404).json({ error: "Трек не найден" });
+  const { fileName } = u.tracks[id];
+  delete u.tracks[id];
+  u.liked = u.liked.filter((x) => x !== id);
+  u.playlists.forEach((p) => { p.trackIds = p.trackIds.filter((x) => x !== id); });
+  save();
+  // Файл стираем, только если его нет ни у кого из пользователей
+  const used = Object.values(state().users).some((x) => Object.values(x.tracks).some((t) => t.fileName === fileName));
+  if (!used) fs.rmSync(path.join(AUDIO, path.basename(fileName)), { force: true });
+  res.json({ ok: true });
+});
+
+app.put("/api/state", auth, (req, res) => {
+  const db = req.user;
   const { playlists, liked } = req.body || {};
 
   if (Array.isArray(playlists)) {
@@ -49,7 +91,8 @@ app.put("/api/state", (req, res) => {
 });
 
 app.get("/api/stream/:id", (req, res) => {
-  const track = state().tracks[req.params.id];
+  const user = byKey(String(req.query.key || ""));
+  const track = user && Object.hasOwn(user.tracks, req.params.id) ? user.tracks[req.params.id] : null;
 
   if (!track?.fileName) {
     return res.status(404).json({ error: "Аудиофайл не найден" });

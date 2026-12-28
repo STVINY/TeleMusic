@@ -33,3 +33,12 @@ button.playlist-card{text-align:left;color:inherit}button:disabled{opacity:.5;cu
 .source-steps strong { display: block; color: #f5efff; margin-bottom: 5px; }
 .source-steps p { margin: 0; color: #aaa1b7; font-size: 13px; line-height: 1.55; }
 .source-steps a { color: #d3a9ff; text-decoration: underline; }
+
+.player-bar{cursor:pointer}
+.full-player{position:fixed;inset:0;z-index:15;overflow:auto;background:#0e0a15;display:flex;flex-direction:column;align-items:center;gap:18px;padding:calc(18px + env(safe-area-inset-top)) 24px calc(24px + env(safe-area-inset-bottom))}
+.full-player .back{align-self:flex-start}
+.full-cover{width:min(72vw,38vh,320px);aspect-ratio:1;flex-shrink:0;border-radius:24px;display:grid;place-items:center}
+.full-title{display:grid;gap:6px;text-align:center;max-width:100%;overflow-wrap:anywhere}.full-title strong{font-size:20px}.full-title span{font-size:13px;color:#9b92a6}
+.full-player .progress-line{width:min(100%,420px);flex-shrink:0}
+.full-time{width:min(100%,420px);display:flex;justify-content:space-between;font-size:11px;color:#8c8396;margin-top:-14px}
+.full-buttons{display:flex;align-items:center;justify-content:center;gap:28px}.full-buttons .play-button{width:64px;height:64px}

@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { AUDIO, state, save } from "./store.js";
+import crypto from "node:crypto";
+import { AUDIO, state, save, getUser } from "./store.js";
 
 const API = "https://api.telegram.org/bot";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const QUOTA = Number(process.env.USER_QUOTA_MB || 1000) * 1024 * 1024;
 let running = false;
 let botInfo = null;
 
@@ -30,29 +32,19 @@ function audioInfo(message) {
 }
 
 async function handleMessage(token, message) {
-  const db = state();
-  const chatId = String(message.chat?.id ?? "");
-  if (!chatId) return;
+  if (message.chat?.type !== "private") return;
+  const chatId = String(message.chat.id);
   const text = (message.text || "").trim();
-  if (text.startsWith("/start")) {
-    if (!db.ownerChatId) {
-      db.ownerChatId = chatId;
-      db.ownerName = [message.from?.first_name, message.from?.last_name].filter(Boolean).join(" ") || "Пользователь";
-      save();
-      await call(token, "sendMessage", { chat_id: chatId, text: "🎵 TeleMusic подключён! Теперь отправляй мне аудиофайлы или музыкальные документы — они появятся в твоей медиатеке." });
-    } else if (db.ownerChatId === chatId) {
-      await call(token, "sendMessage", { chat_id: chatId, text: "Снова привет! Отправляй музыку сюда — я добавлю её в TeleMusic. Команда /help покажет подсказку." });
-    } else {
-      await call(token, "sendMessage", { chat_id: chatId, text: "Этот бот уже настроен владельцем TeleMusic и не принимает файлы от других аккаунтов." });
-    }
-    return;
-  }
-  if (text === "/help") {
-    await call(token, "sendMessage", { chat_id: chatId, text: "Отправь аудио как обычный музыкальный файл или как документ. Поддерживаются MP3, M4A, AAC, OGG, FLAC и WAV. Треки появятся в медиатеке TeleMusic автоматически." });
-    return;
-  }
-  if (db.ownerChatId !== chatId) {
-    await call(token, "sendMessage", { chat_id: chatId, text: "Сначала открой бота по команде /start. Если бот уже настроен другим пользователем, он не сможет принимать твои файлы." });
+  const name = [message.from?.first_name, message.from?.last_name].filter(Boolean).join(" ") || "Пользователь";
+  const user = getUser(chatId, name);
+  save();
+  const say = (t, extra) => call(token, "sendMessage", { chat_id: chatId, text: t, ...extra });
+
+  if (text.startsWith("/start") || text === "/help" || text === "/reset") {
+    if (text === "/reset") { user.key = crypto.randomBytes(24).toString("hex"); save(); }
+    const url = (process.env.PUBLIC_URL || `http://127.0.0.1:${process.env.PORT || 3001}`).replace(/\/$/, "");
+    const button = url.startsWith("https://") ? { reply_markup: { inline_keyboard: [[{ text: "🎵 Открыть TeleMusic", web_app: { url } }]] } } : {};
+    await say(`🎵 Отправляй мне аудиофайлы (до 20 МБ), и они появятся в твоей личной медиатеке.\n\nЛичная ссылка для браузера (никому не передавай):\n${url}/#key=${user.key}\n\n/reset — заменить ссылку, если она попала к другим.`, button);
     return;
   }
   const info = audioInfo(message);
@@ -64,17 +56,19 @@ async function handleMessage(token, message) {
   }
   const unique = info.file.file_unique_id || info.file.file_id;
   const id = `tg_${unique}`;
-  if (db.tracks[id]) {
-    await call(token, "sendMessage", { chat_id: chatId, text: `Этот трек уже есть в медиатеке: ${db.tracks[id].title}` });
+  if (user.tracks[id]) {
+    await call(token, "sendMessage", { chat_id: chatId, text: `Этот трек уже есть в медиатеке: ${user.tracks[id].title}` });
     return;
   }
   await call(token, "sendMessage", { chat_id: chatId, text: `⏳ Добавляю «${info.title}» в медиатеку…` });
   try {
-    const fileMeta = await call(token, "getFile", { file_id: info.file.file_id });
+    const used = Object.values(user.tracks).reduce((sum, t) => sum + (t.size || 0), 0);
+    if (used + (info.file.file_size || 0) > QUOTA) { await say("Твоё хранилище заполнено. Удали лишние треки в приложении."); return; }
     if (info.file.file_size && info.file.file_size > 20 * 1024 * 1024) {
       await call(token, "sendMessage", { chat_id: chatId, text: "Файл больше 20 МБ. Облачный Telegram Bot API не позволяет скачать его этим способом. Попробуй отправить файл меньшего размера." });
       return;
     }
+    const fileMeta = await call(token, "getFile", { file_id: info.file.file_id });
     const url = `https://api.telegram.org/file/bot${token}/${fileMeta.file_path}`;
     const response = await fetch(url, { signal: AbortSignal.timeout(120000) });
     if (!response.ok) throw new Error(`Не удалось скачать файл (${response.status})`);
@@ -82,15 +76,14 @@ async function handleMessage(token, message) {
     const filename = `${id}${ext.replace(/[^.a-z0-9]/gi, "")}`;
     const target = path.join(AUDIO, filename);
     const bytes = Buffer.from(await response.arrayBuffer());
-    fs.writeFileSync(target, bytes);
-    db.tracks[id] = {
+    fs.writeFileSync(target + ".tmp", bytes);
+    fs.renameSync(target + ".tmp", target);
+    user.tracks[id] = {
       id, title: info.title, artist: info.artist, duration: info.duration,
       size: bytes.length, date: Math.floor(Date.now() / 1000), chatTitle: "Telegram",
       fileName: filename, mime: info.file.mime_type || "audio/mpeg",
     };
-    db.playlists ??= [];
-    let inbox = db.playlists.find(p => p.id === "inbox");
-    if (!inbox) { inbox = { id: "inbox", name: "Входящие", trackIds: [] }; db.playlists.unshift(inbox); }
+    const inbox = getUser(chatId).playlists.find((p) => p.id === "inbox");
     if (!inbox.trackIds.includes(id)) inbox.trackIds.unshift(id);
     save();
     await call(token, "sendMessage", { chat_id: chatId, text: `✅ Добавлено в TeleMusic: ${info.title}` });
@@ -101,8 +94,7 @@ async function handleMessage(token, message) {
 }
 
 export function botStatus() {
-  const db = state();
-  return { configured: Boolean(process.env.BOT_TOKEN), running, username: botInfo?.username || null, ownerConnected: Boolean(db.ownerChatId), ownerName: db.ownerName || "" };
+  return { configured: Boolean(process.env.BOT_TOKEN), running, username: botInfo?.username || null };
 }
 
 export async function startBot() {
@@ -112,6 +104,8 @@ export async function startBot() {
   try {
     botInfo = await call(token, "getMe", {});
     await call(token, "deleteWebhook", { drop_pending_updates: false }).catch(() => {});
+    const url = process.env.PUBLIC_URL;
+    if (url?.startsWith("https://")) await call(token, "setChatMenuButton", { menu_button: { type: "web_app", text: "TeleMusic", web_app: { url } } }).catch(() => {});
     console.log(`[bot] @${botInfo.username} готов принимать музыку`);
   } catch (e) {
     console.error("[bot] Не удалось запустить бота:", e.message);
@@ -122,9 +116,10 @@ export async function startBot() {
     try {
       const updates = await call(token, "getUpdates", { offset: state().botOffset || 0, timeout: 25, allowed_updates: ["message"] });
       for (const update of updates) {
+        // offset сохраняем после обработки, чтобы файл не потерялся при сбое
+        if (update.message) await handleMessage(token, update.message).catch((e) => console.error("[bot]", e.message));
         state().botOffset = update.update_id + 1;
         save();
-        if (update.message) await handleMessage(token, update.message);
       }
     } catch (e) {
       console.error("[bot] Ошибка получения обновлений:", e.message);
