@@ -1,3 +1,4 @@
+import type React from "react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Home, Library, Search, ListMusic, Radio, Play, Pause, SkipForward, SkipBack, Heart, MoreHorizontal,
@@ -48,7 +49,7 @@ function Sheet({ track, playlists, onToggle, onCreate, onClose, onDelete }: { on
 }
 
 /* ---------- источники: Telegram-бот ---------- */
-function Sources({ bot, onRefresh }: { bot: BotStatus | null; onRefresh: () => void }) {
+function Sources({ bot, onRefresh, children }: { children?: React.ReactNode; bot: BotStatus | null; onRefresh: () => void }) {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
   const [copied, setCopied] = useState(false);
@@ -79,7 +80,8 @@ function Sources({ bot, onRefresh }: { bot: BotStatus | null; onRefresh: () => v
       {bot?.ownerConnected && <div className="job">Бот привязан к Telegram: {bot.ownerName || "владелец"}.</div>}
       {botUrl && <div className="actions"><button className="primary-button" onClick={() => window.open(botUrl, "_blank", "noopener,noreferrer")}>Открыть Telegram-бота ↗</button><button className="text-button" onClick={() => copy(botUrl)}>{copied ? "Ссылка скопирована" : "Скопировать ссылку"}</button></div>}
       <div className="actions"><button className="text-button" disabled={busy} onClick={refresh}>Обновить статус</button></div>
-      <p className="muted" style={{ fontSize: 12 }}>Версия 4.1 · личные библиотеки</p>
+      {children}
+      <p className="muted" style={{ fontSize: 12 }}>Версия 4.2 · личные библиотеки</p>
       {msg && <p className="telegram-message">{msg}</p>}
       <p className="muted" style={{ marginTop: 16, fontSize: 12 }}>Ограничение: через облачный Telegram Bot API можно скачивать файлы размером до 20 МБ. Для больших файлов понадобится отдельный локальный Bot API Server.</p>
     </div>
@@ -102,7 +104,7 @@ export default function App() {
   const [sheet, setSheet] = useState<Track | null>(null);
   const [toast, setToast] = useState("");
   const dirty = useRef(0); // счётчик несохранённых правок
-  const streamKey = useRef("");
+
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const [queue, setQueue] = useState<string[]>([]);
@@ -124,7 +126,6 @@ export default function App() {
 
   async function reload() {
     const s = await api.state();
-    streamKey.current = s.streamKey;
     setTracks(s.tracks); setBot(s.bot);
     if (!dirty.current) { setPlaylists(s.playlists); setLiked(s.liked); }
   }
@@ -143,7 +144,7 @@ export default function App() {
     return () => clearTimeout(t);
   }, [playlists, liked]);
   useEffect(() => {
-    const timer = window.setInterval(() => { reload().catch(() => {}); }, 5000);
+    const timer = window.setInterval(() => { if (!document.hidden) reload().catch(() => {}); }, 15000);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -164,7 +165,9 @@ export default function App() {
   function load(id: string) {
     const a = audioRef.current; if (!a) return;
     setCurId(id); setTime(0); setDur(0); setBuffering(true);
-    a.src = `/api/stream/${encodeURIComponent(id)}?key=${streamKey.current}`;
+    const stream = tracks.find(t => t.id === id)?.stream;
+    if (!stream) { a.pause(); flash("Отправьте этот трек боту ещё раз"); return; }
+    a.src = stream;
     a.play().catch(() => {});
   }
   function play(id: string, list: Track[]) { setQueue(list.map(t => t.id)); load(id); }
@@ -279,7 +282,18 @@ export default function App() {
         {plTracks.length ? <TrackList {...listProps(plTracks)} /> : <div className="empty"><ListMusic size={30} /><p>Здесь пока пусто. Добавляй треки через «⋯» в списке.</p></div>}
       </section>}
 
-      {tab === "Источники" && <Sources bot={bot} onRefresh={() => reload()} />}
+      {tab === "Источники" && <Sources bot={bot} onRefresh={() => reload()}>
+      <button className="sheet-row" onClick={() => {
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(new Blob([JSON.stringify({ tracks: tracks.map(({ stream, ...t }) => t), playlists, liked })], { type: "application/json" }));
+        link.download = "telemusic-backup.json"; link.click();
+      }}>Скачать резервную копию</button>
+      <label className="sheet-row">Восстановить из копии<input type="file" accept=".json" hidden onChange={async e => {
+        const file = e.target.files?.[0]; if (!file) return;
+        try { await api.importBackup(JSON.parse(await file.text())); await reload(); flash("Медиатека восстановлена"); }
+        catch (err: any) { flash(err.message); }
+      }} /></label>
+      </Sources>}
     </main>
 
     <div className="player-bar" onClick={e => { if (cur && !(e.target as HTMLElement).closest("button,input,.progress-line")) setExpanded(true); }}>

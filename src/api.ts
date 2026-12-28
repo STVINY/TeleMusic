@@ -1,7 +1,7 @@
-export type Track = { id: string; title: string; artist: string; duration: number; size: number; date: number; chatTitle?: string; mime?: string };
+export type Track = { stream?: string | null; id: string; title: string; artist: string; duration: number; size: number; date: number; chatTitle?: string; mime?: string };
 export type Playlist = { id: string; name: string; trackIds: string[] };
 export type BotStatus = { configured: boolean; running: boolean; username: string | null; ownerConnected: boolean; ownerName: string };
-export type State = { tracks: Track[]; playlists: Playlist[]; liked: string[]; bot: BotStatus; streamKey: string };
+export type State = { tracks: Track[]; playlists: Playlist[]; liked: string[]; bot: BotStatus };
 
 export class ApiError extends Error { constructor(public status: number, msg: string) { super(msg); } }
 const initData = (window as any).Telegram?.WebApp?.initData as string | undefined;
@@ -19,5 +19,6 @@ export const api = {
   state: () => req<State>("/api/state"),
   saveState: (s: { playlists: Playlist[]; liked: string[] }) => req<{ ok: boolean }>("/api/state", "PUT", s),
   deleteTrack: (id: string) => req<{ ok: boolean }>(`/api/tracks/${encodeURIComponent(id)}`, "DELETE"),
+  importBackup: (data: unknown) => req<{ ok: boolean }>("/api/import", "POST", data),
   botStatus: () => req<BotStatus>("/api/bot/status"),
 };
